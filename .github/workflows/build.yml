@@ -5,14 +5,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: git apply all-fixes-v9.patch
+      - run: git apply all-fixes-v10.patch
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libasound2-dev pkg-config
       - run: cargo build --release
-      - run: set -o pipefail; cargo test --release -- install_gate checkpoint hidden prompt army 2>&1 | tee /tmp/test.log | grep -E "^test result|running [0-9]+ test|^test .* FAILED|failures:"
+      - run: set -o pipefail; cargo test --release -- install_gate checkpoint hidden prompt army 2>&1 | tee /tmp/test.log | grep -E "^test result|running [0-9]+ test|^test.* FAILED|failures:"
       - if: always()
         run: 'grep -E "^test result" /tmp/test.log >> "$GITHUB_STEP_SUMMARY" || true'
       - run: 'grep -Eq "^test result: ok\. [1-9][0-9]* passed" /tmp/test.log'
