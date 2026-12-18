@@ -12,7 +12,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libasound2-dev pkg-config
       - run: cargo build --release
-      - run: cargo test --release install_gate checkpoint hidden 2>&1 | tail -30
+      - run: set -o pipefail; cargo test --release -- install_gate checkpoint hidden 2>&1 | tail -40
       - run: ./target/release/alphacode --version || true
       - uses: actions/upload-artifact@v4
         with:
