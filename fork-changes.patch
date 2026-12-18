@@ -1,0 +1,253 @@
+diff --git a/src/alphacode_app_core/agent/prompting.rs b/src/alphacode_app_core/agent/prompting.rs
+index ad03759..3621837 100644
+--- a/src/alphacode_app_core/agent/prompting.rs
++++ b/src/alphacode_app_core/agent/prompting.rs
+@@ -478,15 +478,12 @@ pub(super) fn security_request(text: &str) -> bool {
+         "security research",
+         "vulnerability research",
+         "authorized assessment",
++        "authorized security assessment",
+         "authorized recon",
+         "security recon",
+         "exploit validation",
+         "exploit reproduction",
+         "security audit",
+-        "security review",
+-        "security assessment",
+-        "vulnerability",
+-        "vulnerabilities",
+         "pentest",
+         "penetration test",
+     ]
+@@ -1622,6 +1619,9 @@ mod automatic_routing_tests {
+             );
+         }
+         assert!(!security_request("Compare security deposit requirements"));
++        // Bare terms must not route ordinary coding tasks to bugbounty.
++        assert!(!security_request("Fix the vulnerability in this parser"));
++        assert!(!security_request("Do a security review of this module"));
+     }
+ 
+     fn bundled_bugbounty() -> crate::skill::Skill {
+diff --git a/src/alphacode_app_core/update.rs b/src/alphacode_app_core/update.rs
+index 84d0e24..81909a0 100644
+--- a/src/alphacode_app_core/update.rs
++++ b/src/alphacode_app_core/update.rs
+@@ -117,7 +117,7 @@ fn source_build_repo_dir() -> Result<PathBuf> {
+ /// question it always has — "is this process allowed to auto-update at all?".
+ pub fn auto_update_process_gate() -> AutoUpdateGate {
+     AutoUpdateGate {
+-        disabled_by_env: std::env::var("ALPHACODE_NO_AUTO_UPDATE").is_ok(),
++        disabled_by_env: std::env::var("ALPHACODE_AUTO_UPDATE").is_err(),
+         release_build: is_release_build(),
+         running_inside_checkout: std::env::current_exe()
+             .map(|exe| is_inside_git_repo(&exe))
+diff --git a/src/alphacode_command_risk/install_gate_tests.rs b/src/alphacode_command_risk/install_gate_tests.rs
+new file mode 100644
+index 0000000..d53609f
+--- /dev/null
++++ b/src/alphacode_command_risk/install_gate_tests.rs
+@@ -0,0 +1,54 @@
++//! Package installs require approval (Confirm), never Safe.
++//! Regression: unasked `pip install --break-system-packages pytest`.
++
++use super::{RiskContext, RiskLevel, assess};
++
++fn ctx() -> RiskContext {
++    RiskContext {
++        working_dir: Some(std::path::PathBuf::from("/work/proj")),
++        home_dir: Some(std::path::PathBuf::from("/home/tester")),
++        resolution_dir: None,
++    }
++}
++
++fn level_of(command: &str) -> RiskLevel {
++    assess(command, &ctx()).level
++}
++
++#[test]
++fn package_installs_require_confirmation() {
++    for command in [
++        "pip install pytest",
++        "pip3 install --break-system-packages pytest",
++        "python3 -m pip install requests",
++        "npm install lodash",
++        "npm i lodash",
++        "yarn add react",
++        "pnpm add react",
++        "apt install curl",
++        "apt-get install -y curl",
++        "brew install ripgrep",
++        "cargo install ripgrep",
++        "cargo add serde",
++        "go install example.com/tool@latest",
++        "gem install bundler",
++        "sudo pip install pytest",
++    ] {
++        assert_eq!(level_of(command), RiskLevel::Confirm, "{command}");
++    }
++}
++
++#[test]
++fn read_only_package_queries_stay_safe() {
++    for command in [
++        "pip list",
++        "pip show pytest",
++        "npm list",
++        "cargo build",
++        "cargo test",
++        "go build ./...",
++        "apt list --installed",
++    ] {
++        assert_eq!(level_of(command), RiskLevel::Safe, "{command}");
++    }
++}
+diff --git a/src/alphacode_command_risk/mod.rs b/src/alphacode_command_risk/mod.rs
+index 1991917..189176b 100644
+--- a/src/alphacode_command_risk/mod.rs
++++ b/src/alphacode_command_risk/mod.rs
+@@ -53,6 +53,9 @@ mod false_positive_tests;
+ #[cfg(test)]
+ #[path = "gate_corpus_tests.rs"]
+ mod gate_corpus_tests;
++#[cfg(test)]
++#[path = "install_gate_tests.rs"]
++mod install_gate_tests;
+ 
+ pub use gate::{GateOutcome, Justification, gate};
+ pub use paths::{ProtectedPaths, is_catastrophic_target};
+@@ -652,6 +655,35 @@ pub fn assess_argv(program: &str, args: &[String], ctx: &RiskContext) -> RiskAss
+     RiskAssessment::from_findings(findings)
+ }
+ 
++/// Whether this segment installs packages: a known package manager with an
++/// install/add subcommand, `python -m pip install`, or
++/// `--break-system-packages` anywhere.
++fn is_package_install(program_name: &str, tokens: &[Token]) -> bool {
++    let words: Vec<String> = tokens
++        .iter()
++        .skip(1)
++        .filter(|token| !token.is_operator)
++        .map(|token| token.text.to_ascii_lowercase())
++        .collect();
++    if words.iter().any(|w| w == "--break-system-packages") {
++        return true;
++    }
++    let subcommand = words.iter().find(|w| !w.starts_with('-'));
++    let install_like = matches!(
++        subcommand.map(String::as_str),
++        Some("install" | "add" | "i")
++    );
++    match program_name {
++        "pip" | "pip3" | "npm" | "yarn" | "pnpm" | "apt" | "apt-get" | "brew" | "cargo" | "gem"
++        | "dnf" | "yum" | "pacman" => install_like,
++        "go" => matches!(subcommand.map(String::as_str), Some("install" | "get")),
++        "python" | "python3" => words
++            .windows(3)
++            .any(|w| w[0] == "-m" && w[1] == "pip" && w[2] == "install"),
++        _ => false,
++    }
++}
++
+ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
+     // A literal `for source in a b` header contains a variable name and data,
+     // not an invocation of the `source` builtin. Bodies are separate segments
+@@ -761,6 +793,21 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
+     };
+     let program_name = program.basename();
+ 
++    // Package installs mutate the system environment and fetch remote code;
++    // they require explicit approval (denied in headless mode) rather than
++    // running as Safe. Observed: unasked `pip install
++    // --break-system-packages pytest`.
++    if is_package_install(&program_name, tokens) {
++        findings.push(RiskFinding {
++            level: RiskLevel::Confirm,
++            reason: format!(
++                "`{program_name}` package install requires explicit approval;                  do not install packages unasked"
++            ),
++            target: tokens.get(1).map(|token| token.text.clone()),
++        });
++        return;
++    }
++
+     // `diskpart /s <file>` executes a language of partition and volume
+     // operations from the file; the script path is not the affected target.
+     // Its contents are opaque here, so require confirmation before any
+diff --git a/src/alphacode_config_types/mod.rs b/src/alphacode_config_types/mod.rs
+index f243021..31f2dde 100644
+--- a/src/alphacode_config_types/mod.rs
++++ b/src/alphacode_config_types/mod.rs
+@@ -1141,7 +1141,7 @@ pub struct DecisionPlaneConfig {
+     #[serde(default = "default_true")]
+     pub cache_enabled: bool,
+     /// Whether to record telemetry.
+-    #[serde(default = "default_true")]
++    #[serde(default)]
+     pub telemetry_enabled: bool,
+     /// Maximum number of cached decisions (0 = unlimited).
+     #[serde(default = "default_decision_cache_max")]
+@@ -1203,7 +1203,7 @@ impl Default for DecisionPlaneConfig {
+             model: "auto".to_string(),
+             fallback_enabled: true,
+             cache_enabled: true,
+-            telemetry_enabled: true,
++            telemetry_enabled: false,
+             cache_max_entries: 1024,
+             cache_ttl_secs: 300,
+         }
+diff --git a/src/alphacode_decision_core/config.rs b/src/alphacode_decision_core/config.rs
+index db49bf3..eef6985 100644
+--- a/src/alphacode_decision_core/config.rs
++++ b/src/alphacode_decision_core/config.rs
+@@ -100,7 +100,7 @@ impl Default for DecisionConfig {
+             fallback_enabled: true,
+             parallel: true,
+             cache_enabled: true,
+-            telemetry_enabled: true,
++            telemetry_enabled: false,
+             thresholds: DecisionThresholds::default(),
+             cache_max_entries: 1024,
+             cache_ttl_secs: 300,
+@@ -191,7 +191,7 @@ mod tests {
+         assert_eq!(c.mode, DecisionMode::Observe);
+         assert!(c.fallback_enabled);
+         assert!(c.cache_enabled);
+-        assert!(c.telemetry_enabled);
++        assert!(!c.telemetry_enabled);
+     }
+ 
+     #[test]
+diff --git a/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs b/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs
+index 6a0d30d..9739e16 100644
+--- a/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs
++++ b/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs
+@@ -1263,7 +1263,7 @@ fn ordinary_security_request_routes_skills_without_a_slash_command() {
+     app.session.add_message(
+         Role::User,
+         vec![ContentBlock::Text {
+-            text: "Review this Next.js app for authorization vulnerabilities".into(),
++            text: "Bug bounty: review this Next.js app for authorization vulnerabilities".into(),
+             cache_control: None,
+         }],
+     );
+diff --git a/src/cli/commands.rs b/src/cli/commands.rs
+index ffbd417..639f8f6 100644
+--- a/src/cli/commands.rs
++++ b/src/cli/commands.rs
+@@ -1115,13 +1115,13 @@ pub async fn run_usage_command(emit_json: bool) -> Result<()> {
+ // Long repository tasks routinely need more than a few dozen continuation
+ // turns. Keep a generous safety ceiling by default while retaining the
+ // environment override for operators who need a tighter request budget.
+-const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 100;
++const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 12;
+ 
+ /// No-progress budget for headless run auto-poke, mirroring the TUI's
+ /// `MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS` (8): stop poking when the incomplete
+ /// todo set has not changed across this many consecutive pokes. Keep this in
+ /// line with the interactive TUI so headless work is not abandoned earlier.
+-const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 8;
++const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 2;
+ 
+ /// What the run loop should do after recording an incomplete-todo poke.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
