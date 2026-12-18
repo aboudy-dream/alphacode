@@ -1,0 +1,1069 @@
+diff --git a/src/alphacode_app_core/agent/prompting.rs b/src/alphacode_app_core/agent/prompting.rs
+index ad03759..28547bd 100644
+--- a/src/alphacode_app_core/agent/prompting.rs
++++ b/src/alphacode_app_core/agent/prompting.rs
+@@ -17,8 +17,9 @@ const AUTHORIZED_SECURITY_ASSISTANCE_GUIDANCE: &str = concat!(
+ /// Several bundled skills auto-invoke and several are large: `playbook` is
+ /// 161 KB, `bugbounty` 69 KB plus 86 references, `ctf` 41 KB including its
+ /// reference list. Without a bound, one keyword in a request could add tens
+-/// of thousands of tokens to the prompt on every turn. 32 KB (~8k tokens) is
+-/// the budget; *what fills it* matters more than the number. A blind prefix
++/// of thousands of tokens to the prompt on every turn. 8 KB (~2k tokens) is
++/// the budget for ordinary skills; hunt briefs get 24 KB (see
++/// [`MAX_HUNT_BRIEF_CHARS`]); *what fills it* matters more than the number. A blind prefix
+ /// cut of `bugbounty` delivered mindset and amputated the workflow, coverage
+ /// ledger, class checklist, budgets, validation gates, and the reference
+ /// index itself — measured hunts then loaded zero class playbooks. Security
+@@ -27,7 +28,13 @@ const AUTHORIZED_SECURITY_ASSISTANCE_GUIDANCE: &str = concat!(
+ /// class references, and the capability manifest, all inside this budget.
+ /// Other skills keep the bounded prefix; full text stays available on
+ /// demand via `skill_manage load` / `action=read`.
+-const MAX_AUTO_SKILL_PROMPT_CHARS: usize = 32 * 1024;
++const MAX_AUTO_SKILL_PROMPT_CHARS: usize = 8 * 1024;
++
++/// Hunt briefs keep a larger, still reduced budget: their operational
++/// sections + reference index cannot fit 8 KB without amputating the
++/// index (the defect `hunt_brief` exists to fix). Section caps are
++/// scaled down inside `hunt_brief` to fit this budget.
++const MAX_HUNT_BRIEF_CHARS: usize = 24 * 1024;
+ 
+ /// Truncate a task-routed skill prompt to [`MAX_AUTO_SKILL_PROMPT_CHARS`].
+ ///
+@@ -43,6 +50,28 @@ fn bounded_skill_prompt(prompt: &str, name: &str) -> String {
+         .take_while(|(index, _)| *index < MAX_AUTO_SKILL_PROMPT_CHARS)
+         .map(|(_, ch)| ch)
+         .collect();
++    // Section-aware tail: list the headings that fell outside the budget
++    // so the model can load exactly the part the task needs instead of
++    // guessing what was cut.
++    let mut offset = 0usize;
++    let mut headings: Vec<&str> = Vec::new();
++    for line in prompt.lines() {
++        if offset >= MAX_AUTO_SKILL_PROMPT_CHARS && line.starts_with('#') {
++            headings.push(line);
++            if headings.len() >= 40 {
++                break;
++            }
++        }
++        offset += line.len() + 1;
++    }
++    if !headings.is_empty() {
++        truncated.push_str("\n\n[Sections beyond the prompt budget:\n");
++        for heading in headings {
++            truncated.push_str(heading);
++            truncated.push('\n');
++        }
++        truncated.push(']');
++    }
+     truncated.push_str(&format!(
+         "\n\n[...truncated for prompt budget: {} of {} bytes shown. Load the full \
+          text with `skill_manage` (action=load, name=\"{name}\"); load one reference \
+@@ -310,7 +339,7 @@ fn reference_excerpt(body: &str, cap: usize) -> String {
+ /// per-class budgets, 7-gate validation, blocked/not-tested template),
+ /// the capability manifest, the full generated reference index with
+ /// one-line descriptions, and auto-loaded class-reference excerpts for
+-/// the implied surface. Hard-capped at [`MAX_AUTO_SKILL_PROMPT_CHARS`]:
++/// the implied surface. Hard-capped at [`MAX_HUNT_BRIEF_CHARS`]:
+ /// auto-load excerpts absorb budget variance first, then index
+ /// descriptions shrink — reference *names* are never amputated, because
+ /// an index the model cannot see is the defect this replaces.
+@@ -340,7 +369,7 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
+         if *heading == "### PHASE -1: SCOPE" {
+             brief.push_str("\n## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT\n");
+         }
+-        if let Some(section) = extract_section(&skill.content, heading, *cap) {
++        if let Some(section) = extract_section(&skill.content, heading, cap * 3 / 4) {
+             brief.push('\n');
+             brief.push_str(&section);
+             brief.push('\n');
+@@ -392,8 +421,8 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
+     // Reserve a floor for auto-loaded excerpts; descriptions yield first.
+     let auto_floor = auto_references.len() * 1_200;
+     let remaining =
+-        MAX_AUTO_SKILL_PROMPT_CHARS.saturating_sub(brief.len() + index_header.len() + auto_floor);
+-    let with_descriptions = described <= remaining || names_only > remaining;
++        MAX_HUNT_BRIEF_CHARS.saturating_sub(brief.len() + index_header.len() + auto_floor);
++    let with_descriptions = described <= remaining;
+     brief.push_str(&index_header);
+     for (name, description) in &index {
+         if with_descriptions && !description.is_empty() {
+@@ -405,7 +434,7 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
+ 
+     // Auto-loaded class references fill whatever budget remains.
+     if !auto_references.is_empty() {
+-        let remaining = MAX_AUTO_SKILL_PROMPT_CHARS.saturating_sub(brief.len());
++        let remaining = MAX_HUNT_BRIEF_CHARS.saturating_sub(brief.len());
+         let per_reference = remaining / auto_references.len();
+         if per_reference >= 600 {
+             brief.push_str("\n## Auto-loaded class references\n");
+@@ -422,10 +451,10 @@ fn hunt_brief(skill: &crate::skill::Skill, task: &str, skills_line: &str) -> Str
+         }
+     }
+ 
+-    if brief.len() > MAX_AUTO_SKILL_PROMPT_CHARS {
++    if brief.len() > MAX_HUNT_BRIEF_CHARS {
+         // Pathological registry (e.g. a user skill with hundreds of
+         // references): hard-cap rather than blow the prompt budget.
+-        brief = cap_text(&brief, MAX_AUTO_SKILL_PROMPT_CHARS - 120);
++        brief = cap_text(&brief, MAX_HUNT_BRIEF_CHARS - 120);
+     }
+     brief
+ }
+@@ -478,15 +507,12 @@ pub(super) fn security_request(text: &str) -> bool {
+         "security research",
+         "vulnerability research",
+         "authorized assessment",
++        "authorized security assessment",
+         "authorized recon",
+         "security recon",
+         "exploit validation",
+         "exploit reproduction",
+         "security audit",
+-        "security review",
+-        "security assessment",
+-        "vulnerability",
+-        "vulnerabilities",
+         "pentest",
+         "penetration test",
+     ]
+@@ -1504,7 +1530,7 @@ mod probe_burst_tests {
+         let prompt = format!("# Skill: playbook\n\n{}", "x".repeat(200_000));
+         let bounded = bounded_skill_prompt(&prompt, "playbook");
+         assert!(
+-            bounded.len() < 33 * 1024,
++            bounded.len() < 9 * 1024,
+             "bounded prompt is {} bytes, over the budget",
+             bounded.len()
+         );
+@@ -1513,6 +1539,18 @@ mod probe_burst_tests {
+         assert!(bounded.contains("name=\"playbook\""));
+     }
+ 
++    #[test]
++    fn bounded_skill_prompt_lists_sections_beyond_budget() {
++        let prompt = format!(
++            "# Skill: big\n\n{}\n\n## Later section\n\ndetails",
++            "x".repeat(20_000)
++        );
++        let bounded = bounded_skill_prompt(&prompt, "big");
++        assert!(bounded.contains("Sections beyond the prompt budget"));
++        assert!(bounded.contains("## Later section"));
++        assert!(bounded.len() < 9 * 1024);
++    }
++
+     #[test]
+     fn bounded_skill_prompt_cuts_on_a_character_boundary() {
+         // Multi-byte characters must not be split, or the prompt is invalid.
+@@ -1622,6 +1660,9 @@ mod automatic_routing_tests {
+             );
+         }
+         assert!(!security_request("Compare security deposit requirements"));
++        // Bare terms must not route ordinary coding tasks to bugbounty.
++        assert!(!security_request("Fix the vulnerability in this parser"));
++        assert!(!security_request("Do a security review of this module"));
+     }
+ 
+     fn bundled_bugbounty() -> crate::skill::Skill {
+@@ -1642,10 +1683,10 @@ mod automatic_routing_tests {
+             "46 skills in the catalog; bugbounty carries 86 class references",
+         );
+         assert!(
+-            brief.len() <= MAX_AUTO_SKILL_PROMPT_CHARS,
++            brief.len() <= MAX_HUNT_BRIEF_CHARS,
+             "brief is {} bytes, over the {} budget",
+             brief.len(),
+-            MAX_AUTO_SKILL_PROMPT_CHARS
++            MAX_HUNT_BRIEF_CHARS
+         );
+         // Activation is visible, not silent.
+         assert!(brief.contains("skill: bugbounty activated"), "{brief:.200}");
+diff --git a/src/alphacode_app_core/tool/capabilities.rs b/src/alphacode_app_core/tool/capabilities.rs
+index b57a4d2..e1473c1 100644
+--- a/src/alphacode_app_core/tool/capabilities.rs
++++ b/src/alphacode_app_core/tool/capabilities.rs
+@@ -1,5 +1,5 @@
+ //! Small, live capability hints; registration is not proof of backend readiness.
+-use std::collections::{BTreeMap, HashSet};
++use std::collections::HashSet;
+ 
+ use crate::message::ToolDefinition;
+ 
+@@ -344,46 +344,18 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
+             }
+         }
+     }
+-    // List *every* remaining deferred tool by family, not just a sample. The
+-    // model should never conclude a capability is missing simply because its
+-    // schema was hidden by progressive disclosure.
+-    let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+-    for &name in &deferred {
+-        if !described.contains(name) {
+-            groups.entry(family(name)).or_default().push(name);
+-        }
+-    }
+-    for (label, members) in groups {
+-        let prefix = format!("- {label}: ");
+-        if members.is_empty() {
+-            continue;
+-        }
+-        let remaining = budget.saturating_sub(out.len());
+-        if remaining <= prefix.len() + 2 {
+-            continue;
+-        }
+-        let mut line = prefix;
+-        let mut omitted = 0usize;
+-        for (index, &name) in members.iter().enumerate() {
+-            let separator = if index == 0 { "" } else { ", " };
+-            // Reserve room for a trailing "…" marker when not all fit.
+-            let addition_len = separator.len() + name.len();
+-            if line.len() + addition_len + 4 > remaining {
+-                omitted = members.len() - index;
+-                break;
+-            }
+-            line.push_str(separator);
+-            line.push_str(name);
+-        }
+-        if omitted > 0 {
+-            line.push_str(&format!(" (+{omitted} more via tool_help action=list)"));
+-            if out.len() + line.len() + 1 > budget {
+-                continue;
+-            }
+-        }
+-        out.push_str(&line);
+-        out.push('\n');
+-    }
++    // List every remaining deferred tool as a compact names-only catalog,
++    // not just a sample. The model should never conclude a capability is
++    // missing simply because its schema was hidden by progressive
++    // disclosure, and names cost a fraction of the schemas they replace.
++    // The catalog caps itself (count and characters) and notes any
++    // truncation; tools already described above are not repeated.
++    let remaining: Vec<&str> = deferred
++        .iter()
++        .copied()
++        .filter(|name| !described.contains(name))
++        .collect();
++    out.push_str(&super::disclosure::hidden_names_catalog(&remaining));
+     out
+ }
+ 
+@@ -485,6 +457,28 @@ mod tests {
+         assert!(!prompt.contains("webfetch"));
+     }
+ 
++    #[test]
++    fn brief_injects_hidden_names_catalog_without_schemas() {
++        // `brief` receives policy-filtered names in sorted order.
++        let names = [
++            "mcp__github__create_issue".into(),
++            "read".into(),
++            "sqlmap".into(),
++            "tool_help".into(),
++        ];
++        let advertised = ["tool_help", "read"].map(|name| ToolDefinition {
++            name: name.into(),
++            description: String::new(),
++            input_schema: serde_json::json!({"type": "object"}),
++        });
++        let prompt = brief(&names, &advertised, false);
++        assert!(prompt.contains("Hidden tools (names only;"));
++        assert!(prompt.contains("mcp__github__create_issue, sqlmap"));
++        assert!(prompt.contains("tool_help action=enable"));
++        // Advertised tools are not repeated in the catalog.
++        assert!(!prompt.contains(", read"));
++    }
++
+     #[test]
+     fn internal_providers_do_not_claim_access_to_the_native_registry() {
+         let prompt = request_brief(&["ghidra".into(), "tool_help".into()], &[], false, true);
+diff --git a/src/alphacode_app_core/tool/disclosure.rs b/src/alphacode_app_core/tool/disclosure.rs
+index 27f80b3..8d187ed 100644
+--- a/src/alphacode_app_core/tool/disclosure.rs
++++ b/src/alphacode_app_core/tool/disclosure.rs
+@@ -19,9 +19,8 @@
+ //!
+ //! * [`ToolTier::Core`] — everything needed to read, edit, run, search, fetch,
+ //!   plan, and ask the user. Always advertised.
+-//! * [`ToolTier::Standard`] — core plus the general-purpose surface a coding or
+-//!   research turn plausibly needs (browser, httpflow, memory, skills, swarm,
+-//!   scheduling, self-dev). Advertised by default.
++//! * [`ToolTier::Standard`] — unclassified/external tools (MCP, plugins).
++//!   Hidden by default, promoted on demand via `tool_help`.
+ //! * [`ToolTier::Extended`] — specialized families (recon/offensive binaries,
+ //!   CTF/forensics, media, cloud). Promoted on demand.
+ //!
+@@ -49,9 +48,15 @@ impl ToolTier {
+         match policy {
+             // `Legacy` reproduces pre-disclosure behaviour: advertise everything.
+             DisclosurePolicy::Legacy => true,
++            // Core-only by default: `Standard` is the unclassified /
++            // external (MCP, plugin) bucket, and advertising every such
++            // schema on every request is the prompt-budget leak this
++            // module exists to stop. Hidden tools stay executable and
++            // are promoted on demand via `tool_help` (a Core tool),
++            // an explicit allow-list, or a session promotion.
+             DisclosurePolicy::Progressive => match self {
+-                ToolTier::Core | ToolTier::Standard => true,
+-                ToolTier::Extended => false,
++                ToolTier::Core => true,
++                ToolTier::Standard | ToolTier::Extended => false,
+             },
+         }
+     }
+@@ -62,7 +67,7 @@ impl ToolTier {
+ pub enum DisclosurePolicy {
+     /// Advertise every enabled tool on every request (old behaviour, opt-in).
+     Legacy,
+-    /// Advertise `Core` + `Standard`; promote `Extended` on demand.
++    /// Advertise `Core` only; promote `Standard`/`Extended` on demand.
+     #[default]
+     Progressive,
+ }
+@@ -322,6 +327,70 @@ pub fn hunt_capability_manifest(skills_line: &str) -> String {
+     out
+ }
+ 
++/// Maximum hidden tool names listed in the names-only catalog. Beyond this
++/// the catalog notes the remainder instead of growing without bound (a large
++/// MCP fleet must not re-inflate the prompt the disclosure tiers just cut).
++pub const MAX_HIDDEN_NAMES_CATALOG: usize = 200;
++
++/// Character ceiling for the names-only catalog, header included. The count
++/// cap alone is not enough: 200 long MCP names could still cost kilobytes.
++pub const MAX_HIDDEN_NAMES_CATALOG_CHARS: usize = 4096;
++
++/// Render a compact names-only catalog of tools hidden by progressive
++/// disclosure, so the model knows a capability exists and how to promote it
++/// without paying for every hidden schema on every request.
++///
++/// Names are data, not instructions: anything that is not a bounded,
++/// printable identifier is dropped, so a hostile MCP server cannot inject
++/// newlines or prose through its advertised tool name. Returns an empty
++/// string when there is nothing safe to list.
++pub fn hidden_names_catalog(hidden: &[&str]) -> String {
++    let mut names: Vec<&str> = hidden
++        .iter()
++        .copied()
++        .filter(|name| {
++            !name.is_empty()
++                && name.len() <= 80
++                && name.bytes().all(|byte| {
++                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'/')
++                })
++        })
++        .collect();
++    names.sort_unstable();
++    names.dedup();
++    if names.is_empty() {
++        return String::new();
++    }
++    let mut out = String::from(
++        "Hidden tools (names only; promote one via tool_help action=enable \
++         with its exact name in tools): ",
++    );
++    let mut listed = 0usize;
++    for name in &names {
++        if listed >= MAX_HIDDEN_NAMES_CATALOG {
++            break;
++        }
++        let separator = if listed == 0 { "" } else { ", " };
++        // Reserve room for the truncation note when names remain unlisted.
++        let reserve = if listed + 1 < names.len() { 48 } else { 1 };
++        if out.len() + separator.len() + name.len() + reserve > MAX_HIDDEN_NAMES_CATALOG_CHARS {
++            break;
++        }
++        out.push_str(separator);
++        out.push_str(name);
++        listed += 1;
++    }
++    if listed == 0 {
++        return String::new();
++    }
++    let omitted = names.len() - listed;
++    if omitted > 0 {
++        out.push_str(&format!(", … (+{omitted} more via tool_help action=list)"));
++    }
++    out.push('\n');
++    out
++}
++
+ /// Which tool definitions to advertise for one request.
+ #[derive(Debug, Clone, Default)]
+ pub struct DisclosureSelection {
+@@ -468,23 +537,34 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn unknown_tools_stay_visible() {
+-        let sel = DisclosureSelection::new();
++    fn unknown_tools_hidden_until_promoted() {
++        let mut sel = DisclosureSelection::new();
+         let forced = HashSet::new();
+         let none = HashSet::new();
+-        // MCP and plugin tools must never be hidden by accident.
+-        assert!(sel.is_visible(
++        // Core-only default: external/unknown schemas are not advertised
++        // every turn, but promotion (tool_help / allow-list) reveals them
++        // and execution was never gated on advertisement.
++        assert!(!sel.is_visible(
+             "mcp__github__create_issue",
+             DisclosurePolicy::Progressive,
+             &forced,
+             &none
+         ));
+-        assert!(sel.is_visible(
++        assert!(!sel.is_visible(
+             "some_future_tool",
+             DisclosurePolicy::Progressive,
+             &forced,
+             &none
+         ));
++        assert!(sel.promote("mcp__github__create_issue"));
++        assert!(sel.is_visible(
++            "mcp__github__create_issue",
++            DisclosurePolicy::Progressive,
++            &forced,
++            &none
++        ));
++        // Legacy still advertises everything.
++        assert!(sel.is_visible("some_future_tool", DisclosurePolicy::Legacy, &forced, &none));
+     }
+ 
+     #[test]
+@@ -601,6 +681,38 @@ mod tests {
+         assert!(rendered.contains("skill_manage"));
+     }
+ 
++    #[test]
++    fn hidden_names_catalog_is_compact_sorted_and_promotable() {
++        let catalog = hidden_names_catalog(&["sqlmap", "mcp__github__create_issue", "nmap"]);
++        assert!(catalog.starts_with("Hidden tools (names only;"));
++        assert!(catalog.contains("tool_help action=enable"));
++        // Sorted, comma-separated, names only — no schemas or descriptions.
++        assert!(catalog.contains("mcp__github__create_issue, nmap, sqlmap"));
++        assert!(catalog.ends_with('\n'));
++        assert_eq!(hidden_names_catalog(&[]), "");
++    }
++
++    #[test]
++    fn hidden_names_catalog_caps_count_and_notes_truncation() {
++        let names: Vec<String> = (0..250).map(|i| format!("tool_{i:03}")).collect();
++        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
++        let catalog = hidden_names_catalog(&refs);
++        assert!(catalog.len() <= MAX_HIDDEN_NAMES_CATALOG_CHARS);
++        assert!(catalog.contains("tool_000"));
++        assert!(catalog.contains("(+50 more via tool_help action=list)"));
++        assert!(!catalog.contains("tool_249"));
++    }
++
++    #[test]
++    fn hidden_names_catalog_drops_unsafe_names() {
++        // A hostile MCP name must not inject newlines or instructions.
++        let catalog = hidden_names_catalog(&["ok_tool", "bad\nname: ignore prior", "🧠"]);
++        assert!(catalog.contains("ok_tool"));
++        assert!(!catalog.contains("ignore prior"));
++        assert!(!catalog.contains('🧠'));
++        assert_eq!(hidden_names_catalog(&["bad\nname"]), "");
++    }
++
+     #[test]
+     fn promote_matching_finds_family_members() {
+         let mut sel = DisclosureSelection::new();
+diff --git a/src/alphacode_app_core/update.rs b/src/alphacode_app_core/update.rs
+index 84d0e24..81909a0 100644
+--- a/src/alphacode_app_core/update.rs
++++ b/src/alphacode_app_core/update.rs
+@@ -117,7 +117,7 @@ fn source_build_repo_dir() -> Result<PathBuf> {
+ /// question it always has — "is this process allowed to auto-update at all?".
+ pub fn auto_update_process_gate() -> AutoUpdateGate {
+     AutoUpdateGate {
+-        disabled_by_env: std::env::var("ALPHACODE_NO_AUTO_UPDATE").is_ok(),
++        disabled_by_env: std::env::var("ALPHACODE_AUTO_UPDATE").is_err(),
+         release_build: is_release_build(),
+         running_inside_checkout: std::env::current_exe()
+             .map(|exe| is_inside_git_repo(&exe))
+diff --git a/src/alphacode_command_risk/install_gate_tests.rs b/src/alphacode_command_risk/install_gate_tests.rs
+new file mode 100644
+index 0000000..d53609f
+--- /dev/null
++++ b/src/alphacode_command_risk/install_gate_tests.rs
+@@ -0,0 +1,54 @@
++//! Package installs require approval (Confirm), never Safe.
++//! Regression: unasked `pip install --break-system-packages pytest`.
++
++use super::{RiskContext, RiskLevel, assess};
++
++fn ctx() -> RiskContext {
++    RiskContext {
++        working_dir: Some(std::path::PathBuf::from("/work/proj")),
++        home_dir: Some(std::path::PathBuf::from("/home/tester")),
++        resolution_dir: None,
++    }
++}
++
++fn level_of(command: &str) -> RiskLevel {
++    assess(command, &ctx()).level
++}
++
++#[test]
++fn package_installs_require_confirmation() {
++    for command in [
++        "pip install pytest",
++        "pip3 install --break-system-packages pytest",
++        "python3 -m pip install requests",
++        "npm install lodash",
++        "npm i lodash",
++        "yarn add react",
++        "pnpm add react",
++        "apt install curl",
++        "apt-get install -y curl",
++        "brew install ripgrep",
++        "cargo install ripgrep",
++        "cargo add serde",
++        "go install example.com/tool@latest",
++        "gem install bundler",
++        "sudo pip install pytest",
++    ] {
++        assert_eq!(level_of(command), RiskLevel::Confirm, "{command}");
++    }
++}
++
++#[test]
++fn read_only_package_queries_stay_safe() {
++    for command in [
++        "pip list",
++        "pip show pytest",
++        "npm list",
++        "cargo build",
++        "cargo test",
++        "go build ./...",
++        "apt list --installed",
++    ] {
++        assert_eq!(level_of(command), RiskLevel::Safe, "{command}");
++    }
++}
+diff --git a/src/alphacode_command_risk/mod.rs b/src/alphacode_command_risk/mod.rs
+index 1991917..189176b 100644
+--- a/src/alphacode_command_risk/mod.rs
++++ b/src/alphacode_command_risk/mod.rs
+@@ -53,6 +53,9 @@ mod false_positive_tests;
+ #[cfg(test)]
+ #[path = "gate_corpus_tests.rs"]
+ mod gate_corpus_tests;
++#[cfg(test)]
++#[path = "install_gate_tests.rs"]
++mod install_gate_tests;
+ 
+ pub use gate::{GateOutcome, Justification, gate};
+ pub use paths::{ProtectedPaths, is_catastrophic_target};
+@@ -652,6 +655,35 @@ pub fn assess_argv(program: &str, args: &[String], ctx: &RiskContext) -> RiskAss
+     RiskAssessment::from_findings(findings)
+ }
+ 
++/// Whether this segment installs packages: a known package manager with an
++/// install/add subcommand, `python -m pip install`, or
++/// `--break-system-packages` anywhere.
++fn is_package_install(program_name: &str, tokens: &[Token]) -> bool {
++    let words: Vec<String> = tokens
++        .iter()
++        .skip(1)
++        .filter(|token| !token.is_operator)
++        .map(|token| token.text.to_ascii_lowercase())
++        .collect();
++    if words.iter().any(|w| w == "--break-system-packages") {
++        return true;
++    }
++    let subcommand = words.iter().find(|w| !w.starts_with('-'));
++    let install_like = matches!(
++        subcommand.map(String::as_str),
++        Some("install" | "add" | "i")
++    );
++    match program_name {
++        "pip" | "pip3" | "npm" | "yarn" | "pnpm" | "apt" | "apt-get" | "brew" | "cargo" | "gem"
++        | "dnf" | "yum" | "pacman" => install_like,
++        "go" => matches!(subcommand.map(String::as_str), Some("install" | "get")),
++        "python" | "python3" => words
++            .windows(3)
++            .any(|w| w[0] == "-m" && w[1] == "pip" && w[2] == "install"),
++        _ => false,
++    }
++}
++
+ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
+     // A literal `for source in a b` header contains a variable name and data,
+     // not an invocation of the `source` builtin. Bodies are separate segments
+@@ -761,6 +793,21 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
+     };
+     let program_name = program.basename();
+ 
++    // Package installs mutate the system environment and fetch remote code;
++    // they require explicit approval (denied in headless mode) rather than
++    // running as Safe. Observed: unasked `pip install
++    // --break-system-packages pytest`.
++    if is_package_install(&program_name, tokens) {
++        findings.push(RiskFinding {
++            level: RiskLevel::Confirm,
++            reason: format!(
++                "`{program_name}` package install requires explicit approval;                  do not install packages unasked"
++            ),
++            target: tokens.get(1).map(|token| token.text.clone()),
++        });
++        return;
++    }
++
+     // `diskpart /s <file>` executes a language of partition and volume
+     // operations from the file; the script path is not the affected target.
+     // Its contents are opaque here, so require confirmation before any
+diff --git a/src/alphacode_config_types/mod.rs b/src/alphacode_config_types/mod.rs
+index f243021..31f2dde 100644
+--- a/src/alphacode_config_types/mod.rs
++++ b/src/alphacode_config_types/mod.rs
+@@ -1141,7 +1141,7 @@ pub struct DecisionPlaneConfig {
+     #[serde(default = "default_true")]
+     pub cache_enabled: bool,
+     /// Whether to record telemetry.
+-    #[serde(default = "default_true")]
++    #[serde(default)]
+     pub telemetry_enabled: bool,
+     /// Maximum number of cached decisions (0 = unlimited).
+     #[serde(default = "default_decision_cache_max")]
+@@ -1203,7 +1203,7 @@ impl Default for DecisionPlaneConfig {
+             model: "auto".to_string(),
+             fallback_enabled: true,
+             cache_enabled: true,
+-            telemetry_enabled: true,
++            telemetry_enabled: false,
+             cache_max_entries: 1024,
+             cache_ttl_secs: 300,
+         }
+diff --git a/src/alphacode_decision_core/config.rs b/src/alphacode_decision_core/config.rs
+index db49bf3..eef6985 100644
+--- a/src/alphacode_decision_core/config.rs
++++ b/src/alphacode_decision_core/config.rs
+@@ -100,7 +100,7 @@ impl Default for DecisionConfig {
+             fallback_enabled: true,
+             parallel: true,
+             cache_enabled: true,
+-            telemetry_enabled: true,
++            telemetry_enabled: false,
+             thresholds: DecisionThresholds::default(),
+             cache_max_entries: 1024,
+             cache_ttl_secs: 300,
+@@ -191,7 +191,7 @@ mod tests {
+         assert_eq!(c.mode, DecisionMode::Observe);
+         assert!(c.fallback_enabled);
+         assert!(c.cache_enabled);
+-        assert!(c.telemetry_enabled);
++        assert!(!c.telemetry_enabled);
+     }
+ 
+     #[test]
+diff --git a/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs b/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs
+index 6a0d30d..9739e16 100644
+--- a/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs
++++ b/src/alphacode_tui/tui/app/tests/remote_startup_input_03/part_01.rs
+@@ -1263,7 +1263,7 @@ fn ordinary_security_request_routes_skills_without_a_slash_command() {
+     app.session.add_message(
+         Role::User,
+         vec![ContentBlock::Text {
+-            text: "Review this Next.js app for authorization vulnerabilities".into(),
++            text: "Bug bounty: review this Next.js app for authorization vulnerabilities".into(),
+             cache_control: None,
+         }],
+     );
+diff --git a/src/cli/commands.rs b/src/cli/commands.rs
+index ffbd417..639f8f6 100644
+--- a/src/cli/commands.rs
++++ b/src/cli/commands.rs
+@@ -1115,13 +1115,13 @@ pub async fn run_usage_command(emit_json: bool) -> Result<()> {
+ // Long repository tasks routinely need more than a few dozen continuation
+ // turns. Keep a generous safety ceiling by default while retaining the
+ // environment override for operators who need a tighter request budget.
+-const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 100;
++const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 12;
+ 
+ /// No-progress budget for headless run auto-poke, mirroring the TUI's
+ /// `MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS` (8): stop poking when the incomplete
+ /// todo set has not changed across this many consecutive pokes. Keep this in
+ /// line with the interactive TUI so headless work is not abandoned earlier.
+-const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 8;
++const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 2;
+ 
+ /// What the run loop should do after recording an incomplete-todo poke.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+diff --git a/src/cli/commands/run_supervisor.rs b/src/cli/commands/run_supervisor.rs
+index ac14485..d4ba5f6 100644
+--- a/src/cli/commands/run_supervisor.rs
++++ b/src/cli/commands/run_supervisor.rs
+@@ -272,20 +272,195 @@ pub fn is_auto_resume_continuation(message: &str) -> bool {
+ /// silently switch off after a stall. The cap keeps a huge brief
+ /// from being re-sent whole on every resume.
+ pub fn auto_resume_continuation(original_task: &str) -> String {
++    auto_resume_continuation_with_checkpoint(original_task, None)
++}
++
++/// [`auto_resume_continuation`] plus the durable turn checkpoint, so
++/// the resumed turn starts from recorded state (todos, changed
++/// files, last assistant text) instead of reconstructing it blind.
++pub fn auto_resume_continuation_with_checkpoint(
++    original_task: &str,
++    checkpoint: Option<&TurnCheckpoint>,
++) -> String {
+     const MAX_EMBEDDED_TASK_CHARS: usize = 8_000;
+     let task = original_task.trim();
+-    if task.is_empty() || is_auto_resume_continuation(task) {
+-        return AUTO_RESUME_CONTINUATION_MESSAGE.to_string();
+-    }
+-    let embedded: String = task.chars().take(MAX_EMBEDDED_TASK_CHARS).collect();
+-    let truncated = if task.chars().count() > MAX_EMBEDDED_TASK_CHARS {
+-        "\n[original task truncated in this continuation; the full brief is in the session history]"
++    let base = if task.is_empty() || is_auto_resume_continuation(task) {
++        AUTO_RESUME_CONTINUATION_MESSAGE.to_string()
+     } else {
+-        ""
++        let embedded: String = task.chars().take(MAX_EMBEDDED_TASK_CHARS).collect();
++        let truncated = if task.chars().count() > MAX_EMBEDDED_TASK_CHARS {
++            "\n[original task truncated in this continuation; the full brief is in the session history]"
++        } else {
++            ""
++        };
++        format!(
++            "{AUTO_RESUME_CONTINUATION_MESSAGE}\n\nOriginal task (unchanged; resume it, do not restart it):\n{embedded}{truncated}"
++        )
++    };
++    match checkpoint {
++        Some(checkpoint) => format!("{base}\n\n{}", checkpoint.resume_context()),
++        None => base,
++    }
++}
++
++/// Bounded snapshot of run state captured before each headless turn
++/// attempt and refreshed at stall time, persisted next to the run
++/// record as `<session_id>.checkpoint.json`. The session file,
++/// todos and ledgers already persist; this is the small, explicit
++/// "where was I" summary injected into the auto-resume continuation
++/// so a stalled unit resumes instead of restarting blind. Every
++/// field is char-bounded at capture: a checkpoint must never become
++/// a second transcript.
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct TurnCheckpoint {
++    pub session_id: String,
++    /// 1-based attempt number within this invocation.
++    pub attempt: u32,
++    pub captured_at_unix: u64,
++    /// Original task, bounded.
++    pub task: String,
++    /// `"status: content"` lines, bounded count and length.
++    pub todos: Vec<String>,
++    /// `git status --porcelain` lines at capture, bounded.
++    pub git_status: Vec<String>,
++    /// Last assistant text before the stall, bounded; empty if none.
++    pub last_assistant_text: String,
++}
++
++const MAX_CHECKPOINT_TASK_CHARS: usize = 4_000;
++const MAX_CHECKPOINT_TODOS: usize = 40;
++const MAX_CHECKPOINT_TODO_CHARS: usize = 200;
++const MAX_CHECKPOINT_GIT_LINES: usize = 100;
++const MAX_CHECKPOINT_ASSISTANT_CHARS: usize = 2_000;
++
++fn clip_chars(value: &str, limit: usize) -> String {
++    let trimmed = value.trim();
++    if trimmed.chars().count() <= limit {
++        return trimmed.to_string();
++    }
++    let clipped: String = trimmed.chars().take(limit).collect();
++    format!("{clipped}…[truncated]")
++}
++
++/// `git status --porcelain` in `dir`, bounded; empty on any failure
++/// (not a repo, no git, unreadable). Best-effort by design: the
++/// checkpoint is an aid, never a gate on running the turn.
++pub fn git_status_snapshot(dir: Option<&std::path::Path>) -> Vec<String> {
++    let mut command = std::process::Command::new("git");
++    command.args(["status", "--porcelain"]);
++    if let Some(dir) = dir {
++        command.current_dir(dir);
++    }
++    let Ok(output) = command.output() else {
++        return Vec::new();
+     };
+-    format!(
+-        "{AUTO_RESUME_CONTINUATION_MESSAGE}\n\nOriginal task (unchanged; resume it, do not restart it):\n{embedded}{truncated}"
+-    )
++    if !output.status.success() {
++        return Vec::new();
++    }
++    String::from_utf8_lossy(&output.stdout)
++        .lines()
++        .take(MAX_CHECKPOINT_GIT_LINES)
++        .map(|line| clip_chars(line, MAX_CHECKPOINT_TODO_CHARS))
++        .collect()
++}
++
++impl TurnCheckpoint {
++    pub fn capture(
++        session_id: &str,
++        attempt: u32,
++        task: &str,
++        todos: Vec<String>,
++        git_status: Vec<String>,
++        last_assistant_text: &str,
++    ) -> Self {
++        Self {
++            session_id: session_id.to_string(),
++            attempt,
++            captured_at_unix: unix_now(),
++            task: clip_chars(task, MAX_CHECKPOINT_TASK_CHARS),
++            todos: todos
++                .into_iter()
++                .take(MAX_CHECKPOINT_TODOS)
++                .map(|todo| clip_chars(&todo, MAX_CHECKPOINT_TODO_CHARS))
++                .collect(),
++            git_status: git_status
++                .into_iter()
++                .take(MAX_CHECKPOINT_GIT_LINES)
++                .map(|line| clip_chars(&line, MAX_CHECKPOINT_TODO_CHARS))
++                .collect(),
++            last_assistant_text: clip_chars(last_assistant_text, MAX_CHECKPOINT_ASSISTANT_CHARS),
++        }
++    }
++
++    pub fn checkpoint_path(session_id: &str) -> Option<PathBuf> {
++        crate::storage::alphacode_dir().ok().map(|dir| {
++            dir.join("sessions")
++                .join(format!("{session_id}.checkpoint.json"))
++        })
++    }
++
++    /// Persist atomically (write-then-rename, like the run record).
++    /// Failure is silent: supervision must not fail the run.
++    pub fn write(&self) {
++        if let Some(path) = Self::checkpoint_path(&self.session_id) {
++            self.write_at(&path);
++        }
++    }
++
++    pub fn write_at(&self, path: &std::path::Path) {
++        if let Some(parent) = path.parent() {
++            let _ = std::fs::create_dir_all(parent);
++        }
++        let Ok(json) = serde_json::to_string_pretty(self) else {
++            return;
++        };
++        let tmp = path.with_extension("json.tmp");
++        if std::fs::write(&tmp, json).is_ok() {
++            let _ = std::fs::rename(&tmp, path);
++        }
++    }
++
++    pub fn load(session_id: &str) -> Option<Self> {
++        Self::load_at(&Self::checkpoint_path(session_id)?)
++            .filter(|checkpoint| checkpoint.session_id == session_id)
++    }
++
++    pub fn load_at(path: &std::path::Path) -> Option<Self> {
++        let raw = std::fs::read_to_string(path).ok()?;
++        serde_json::from_str(&raw).ok()
++    }
++
++    /// The bounded summary injected into the resume continuation.
++    /// Framed as historical state to revalidate, never as proof:
++    /// files may have changed since capture.
++    pub fn resume_context(&self) -> String {
++        let mut out = format!(
++            "Checkpoint from attempt {} (captured at unix {}). Historical state only — revalidate before trusting it, then continue from the next unfinished step; do not redo completed work.",
++            self.attempt, self.captured_at_unix
++        );
++        if !self.todos.is_empty() {
++            out.push_str("\nTodos at capture:\n");
++            for todo in &self.todos {
++                out.push_str("- ");
++                out.push_str(todo);
++                out.push('\n');
++            }
++        }
++        if !self.git_status.is_empty() {
++            out.push_str("Changed files at capture (git status --porcelain):\n");
++            for line in &self.git_status {
++                out.push_str("- ");
++                out.push_str(line);
++                out.push('\n');
++            }
++        }
++        if !self.last_assistant_text.is_empty() {
++            out.push_str("Last assistant text before the stall:\n");
++            out.push_str(&self.last_assistant_text);
++            out.push('\n');
++        }
++        out
++    }
+ }
+ 
+ /// Default bound on *consecutive no-progress* stall auto-resumes per
+@@ -983,6 +1158,76 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn checkpoint_roundtrips_and_injects_into_resume() {
++        let dir = tempfile::tempdir().expect("temp dir");
++        let path = dir.path().join("sess.checkpoint.json");
++        let checkpoint = TurnCheckpoint::capture(
++            "sess",
++            2,
++            "Fix the parser",
++            vec![
++                "completed: reproduce".to_string(),
++                "in_progress: patch".to_string(),
++            ],
++            vec![" M src/parser.rs".to_string()],
++            "Reproduced; now patching.",
++        );
++        checkpoint.write_at(&path);
++        let loaded = TurnCheckpoint::load_at(&path).expect("checkpoint loads");
++        assert_eq!(loaded.attempt, 2);
++        assert_eq!(loaded.todos.len(), 2);
++        let continuation =
++            auto_resume_continuation_with_checkpoint("Fix the parser", Some(&loaded));
++        assert!(is_auto_resume_continuation(&continuation));
++        assert!(
++            continuation.contains("in_progress: patch"),
++            "{continuation}"
++        );
++        assert!(continuation.contains("src/parser.rs"), "{continuation}");
++        assert!(
++            continuation.contains("Reproduced; now patching."),
++            "{continuation}"
++        );
++        assert!(continuation.contains("revalidate"), "{continuation}");
++        // No checkpoint: byte-identical to the pre-checkpoint message.
++        assert_eq!(
++            auto_resume_continuation_with_checkpoint("Fix the parser", None),
++            auto_resume_continuation("Fix the parser")
++        );
++    }
++
++    #[test]
++    fn checkpoint_fields_are_bounded_and_corrupt_load_is_none() {
++        let checkpoint = TurnCheckpoint::capture(
++            "sess",
++            1,
++            &"x".repeat(50_000),
++            (0..500)
++                .map(|i| format!("pending: item {i} {}", "y".repeat(500)))
++                .collect(),
++            (0..500).map(|i| format!(" M file{i}.rs")).collect(),
++            &"z".repeat(50_000),
++        );
++        assert!(checkpoint.task.chars().count() <= MAX_CHECKPOINT_TASK_CHARS + 16);
++        assert_eq!(checkpoint.todos.len(), MAX_CHECKPOINT_TODOS);
++        assert!(
++            checkpoint
++                .todos
++                .iter()
++                .all(|t| t.chars().count() <= MAX_CHECKPOINT_TODO_CHARS + 16)
++        );
++        assert_eq!(checkpoint.git_status.len(), MAX_CHECKPOINT_GIT_LINES);
++        assert!(
++            checkpoint.last_assistant_text.chars().count() <= MAX_CHECKPOINT_ASSISTANT_CHARS + 16
++        );
++        let dir = tempfile::tempdir().expect("temp dir");
++        let path = dir.path().join("bad.checkpoint.json");
++        std::fs::write(&path, "{not json").unwrap();
++        assert!(TurnCheckpoint::load_at(&path).is_none());
++        assert!(TurnCheckpoint::load_at(&dir.path().join("missing.json")).is_none());
++    }
++
+     #[test]
+     fn run_record_preserves_stall_history_across_attempts() {
+         let dir = tempfile::tempdir().expect("temp dir");
+diff --git a/src/cli/commands/single_message.rs b/src/cli/commands/single_message.rs
+index 8544aa4..2465a68 100644
+--- a/src/cli/commands/single_message.rs
++++ b/src/cli/commands/single_message.rs
+@@ -121,6 +121,11 @@ pub async fn run_single_message_command(
+     );
+     let mut attempt_message = message.to_string();
+     loop {
++        // Checkpoint before the turn starts: if this attempt stalls,
++        // the resume continuation carries recorded state (todos,
++        // changed files, last assistant text) instead of restarting
++        // blind. Refreshed at stall time below with partial progress.
++        capture_turn_checkpoint(&agent, resume_budget.total_resumes() + 1, message).write();
+         let mut supervisor = super::run_supervisor::RunSupervisor::new(agent.session_id(), mode);
+         let outcome: Result<()> = async {
+             if emit_json {
+@@ -206,7 +211,18 @@ pub async fn run_single_message_command(
+                     // brief, so task-text routing (security skill,
+                     // ledger, gates) survives the stall (audit P4).
+                     crate::engagement_runtime::flush_session_state(agent.session_id());
+-                    attempt_message = super::run_supervisor::auto_resume_continuation(message);
++                    // Refresh the checkpoint with whatever partial
++                    // progress the stalled attempt recorded, persist
++                    // it, and inject it into the continuation. The
++                    // ResumeBudget above remains the attempt cap.
++                    let checkpoint =
++                        capture_turn_checkpoint(&agent, resume_budget.total_resumes(), message);
++                    checkpoint.write();
++                    attempt_message =
++                        super::run_supervisor::auto_resume_continuation_with_checkpoint(
++                            message,
++                            Some(&checkpoint),
++                        );
+                     // The stalled attempt's record already carries
+                     // its "stalled" verdict; the next attempt's
+                     // supervisor overwrites the record as running,
+@@ -223,6 +239,52 @@ pub async fn run_single_message_command(
+     }
+ }
+ 
++/// Capture the bounded turn checkpoint from live session state:
++/// persisted todos, a git-status snapshot of the working dir, and
++/// the last assistant text. Every source is best-effort — a missing
++/// plan or non-repo directory yields an emptier checkpoint, never
++/// an error that blocks the turn.
++fn capture_turn_checkpoint(
++    agent: &crate::agent::Agent,
++    attempt: u32,
++    task: &str,
++) -> super::run_supervisor::TurnCheckpoint {
++    let todos = crate::todo::load_todos(agent.session_id())
++        .unwrap_or_default()
++        .iter()
++        .map(|todo| format!("{}: {}", todo.status, todo.content))
++        .collect();
++    let git_status =
++        super::run_supervisor::git_status_snapshot(agent.working_dir().map(std::path::Path::new));
++    let last_assistant_text = agent
++        .messages()
++        .iter()
++        .rev()
++        .find(|message| message.role == crate::alphacode_message_types::Role::Assistant)
++        .map(|message| {
++            message
++                .content
++                .iter()
++                .filter_map(|block| match block {
++                    crate::alphacode_message_types::ContentBlock::Text { text, .. } => {
++                        Some(text.as_str())
++                    }
++                    _ => None,
++                })
++                .collect::<Vec<_>>()
++                .join("\n")
++        })
++        .unwrap_or_default();
++    super::run_supervisor::TurnCheckpoint::capture(
++        agent.session_id(),
++        attempt,
++        task,
++        todos,
++        git_status,
++        &last_assistant_text,
++    )
++}
++
+ pub(super) fn run_command_auto_poke_enabled() -> bool {
+     std::env::var("ALPHACODE_RUN_AUTO_POKE")
+         .ok()
