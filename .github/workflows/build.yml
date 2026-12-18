@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - run: git apply all-fixes-v8.patch
+      - run: git apply all-fixes-v9.patch
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
